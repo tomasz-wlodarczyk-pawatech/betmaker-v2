@@ -213,8 +213,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
             .json({ message: "No suitable betslip found for the target odds" });
         }
 
-        // The frontend shows the cashout label on the pre-bet coupon from
-        // `additionalInfo.cashoutable`, and market/selection names in the
+        // The frontend shows the cashout labels on the pre-bet coupon from
+        // `additionalInfo.cashoutable` and `additionalInfo.inplayBooked` (the
+        // "No in-play cashout" badge), and market/selection names in the
         // user's language. A failed lookup only loses those, so it falls back
         // to "not cashoutable" and the feed's English names instead of
         // failing the slip.
@@ -238,7 +239,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
               ...s,
               marketName: detail?.marketName ?? s.marketName,
               selectionName: detail?.selectionName ?? s.selectionName,
-              additionalInfo: { cashoutable: detail?.cashoutable ?? false },
+              additionalInfo: {
+                cashoutable: detail?.cashoutable ?? false,
+                inplayBooked: detail?.inplayBooked ?? false,
+              },
             };
           }),
         });
