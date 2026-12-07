@@ -127,6 +127,23 @@ function filterByLegOdds(
   return selections.filter((s) => s.odds >= lo && s.odds <= hi);
 }
 
+/**
+ * How many events have at least one pick the generator could use under these
+ * options (selection mode and odds per leg). Backs BetMaker's live
+ * "N matches available" count, so it uses the same pool as `generateBetslip`.
+ */
+export function countEventsWithPicks(
+  events: Event[],
+  options: GenerateBetslipOptions = {},
+): number {
+  const pool = filterByLegOdds(
+    getHotSelections(events, options.selectionMode ?? "all"),
+    options.minLegOdds,
+    options.maxLegOdds,
+  );
+  return new Set(pool.map((s) => s.eventId)).size;
+}
+
 export async function generateBetslip(
   events: Event[],
   targetOdds: number,

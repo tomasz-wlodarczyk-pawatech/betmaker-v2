@@ -82,15 +82,72 @@ export const generateBookingCodeSchema = z.object({
   brandIdentifier: z.string()
 });
 
+// BetMaker v2.1 Leg Options, sent by the main sportsbook frontend. Values are
+// stable keys, not upstream names: the server maps them onto the feed
+// (`server/services/betmakerLegOptions.ts`), so a renamed market or league
+// upstream never changes the contract. Empty lists mean "no restriction".
+export const betMakerKickOffSchema = z.enum(["any", "3h", "12h", "24h", "3d"]);
+export const betMakerSportSchema = z.enum(["football", "basketball"]);
+export const betMakerLeagueSchema = z.enum([
+  "local",
+  "premier-league",
+  "laliga",
+  "serie-a",
+  "bundesliga",
+  "ligue-1",
+  "ucl",
+  "nba",
+  "euroleague",
+]);
+export const betMakerMarketSchema = z.enum([
+  "1X2",
+  "TOTAL_GOALS",
+  "GG_NG",
+  "1UP",
+  "2UP",
+  "DC",
+]);
+
+export const betMakerLegOptionsSchema = z.object({
+  kickOff: betMakerKickOffSchema.optional().default("any"),
+  sports: z.array(betMakerSportSchema).optional().default([]),
+  leagues: z.array(betMakerLeagueSchema).optional().default([]),
+  markets: z.array(betMakerMarketSchema).optional().default([]),
+  // Odds per leg, both ends inclusive. Omitted means "Any".
+  legOdds: z
+    .object({
+      min: z.number().positive().optional(),
+      max: z.number().positive().optional(),
+    })
+    .refine((r) => r.min == null || r.max == null || r.min <= r.max, {
+      message: "legOdds.min must not exceed legOdds.max",
+    })
+    .optional(),
+});
+
 // Public BetMaker endpoint called by the main sportsbook frontend (not this
-// miniapp). Kept deliberately minimal — the odds bounds mirror the BetMaker
-// card's MIN_ODDS/MAX_ODDS so both sides reject the same input.
+// miniapp). The odds bounds mirror the v2.1 spec (1.20 to 100,000) so both
+// sides reject the same input. Every field after `language` is optional: a
+// request without them is handled like the original Home widget call.
 export const betMakerGenerateSchema = z.object({
-  targetOdds: z.number().min(2).max(1000),
+  targetOdds: z.number().min(1.2).max(100000),
   brandIdentifier: z.string().min(1),
   // Language code for market/selection names (e.g. "en", "fr", "sw"). Also
   // accepted as the `X-Pawa-Language` header; defaults to the brand's own.
   language: z.string().optional(),
+  legOptions: betMakerLegOptionsSchema.optional(),
+  // Events already on the player's betslip. New legs avoid them where possible.
+  betslipEventIds: z
+    .array(z.union([z.string(), z.number()]))
+    .optional()
+    .default([])
+    .transform((ids) => ids.map(String)),
+});
+
+// Live "N matches available" count above the Generate button.
+export const betMakerCountSchema = z.object({
+  brandIdentifier: z.string().min(1),
+  legOptions: betMakerLegOptionsSchema.optional(),
 });
 
 export const timeRangeSchema = z.enum([
@@ -167,6 +224,10 @@ export type GenerateBookingCodeRequest = z.infer<
   typeof generateBookingCodeSchema
 >;
 export type BetMakerGenerateRequest = z.infer<typeof betMakerGenerateSchema>;
+export type BetMakerCountRequest = z.infer<typeof betMakerCountSchema>;
+export type BetMakerLegOptions = z.infer<typeof betMakerLegOptionsSchema>;
+export type BetMakerLeague = z.infer<typeof betMakerLeagueSchema>;
+export type BetMakerMarket = z.infer<typeof betMakerMarketSchema>;
 export type AvailableFiltersRequest = z.infer<typeof availableFiltersSchema>;
 export type SavedBetslipsPreferenceRequest = z.infer<
   typeof savedBetslipsPreferenceSchema

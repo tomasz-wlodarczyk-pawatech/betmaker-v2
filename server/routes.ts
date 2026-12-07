@@ -7,16 +7,23 @@ import {
   generateBetslipSchema,
   generateBookingCodeSchema,
   betMakerGenerateSchema,
+  betMakerCountSchema,
+  betMakerLegOptionsSchema,
   availableFiltersSchema,
   switchSelectionSchema,
   savedBetslipsPreferenceSchema,
+  type BetMakerLegOptions,
 } from "@shared/schema";
 import {
   generateBetslip,
   describeInfeasibility,
   findReplacementSelection,
   filterEvents,
+  countEventsWithPicks,
 } from "./services/betslipService";
+import { applyLegOptions } from "./services/betmakerLegOptions";
+import { cachedByBrand } from "./services/eventsCache";
+import type { Event, BetSlipResult } from "@/types";
 import {
   getAllEvents,
   getCategories,
@@ -147,6 +154,49 @@ function getCountryCode(req: Request): string | null {
   return countryCode;
 }
 
+// Leg Options with every option on its default ("Any" / no restriction).
+const DEFAULT_LEG_OPTIONS: BetMakerLegOptions = betMakerLegOptionsSchema.parse(
+  {},
+);
+
+/**
+ * Build one BetMaker slip from `events`.
+ *
+ * With Leg Options (v2.1) only popular (hot) picks are used, as the spec
+ * requires, so the slip comes from the same pool the match count counts. The
+ * generator's best-effort result may land outside the 15% tolerance; the
+ * frontend then shows "the closest we could get".
+ *
+ * Without Leg Options this is the original Home widget behaviour: hot picks
+ * first, widening to every selection only when the hot pool can't reach the
+ * target (e.g. very high odds on a quiet day). A hot slip only counts if its
+ * total is in range.
+ */
+async function pickBetMakerSlip(
+  events: Event[],
+  targetOdds: number,
+  legOptions: BetMakerLegOptions | undefined,
+): Promise<BetSlipResult | null> {
+  if (legOptions) {
+    return generateBetslip(events, targetOdds, 0.15, {
+      selectionMode: "hot",
+      minLegOdds: legOptions.legOdds?.min,
+      maxLegOdds: legOptions.legOdds?.max,
+    });
+  }
+
+  const hot = await generateBetslip(events, targetOdds, 0.15, {
+    selectionMode: "hot",
+  });
+  const hotInRange =
+    hot !== null && Math.abs(hot.totalOdds - targetOdds) <= targetOdds * 0.15;
+  return hotInRange
+    ? hot
+    : ((await generateBetslip(events, targetOdds, 0.15, {
+        selectionMode: "all",
+      })) ?? hot);
+}
+
 export async function registerRoutes(app: Express): Promise<Server> {
   // The BetMaker card in the main sportsbook frontend calls /api/betmaker/*
   // cross-origin from every brand domain, so these routes answer CORS
@@ -174,9 +224,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // must exist in the sportsbook the calling frontend runs against, so the
   // `source` decides which environment the events and selection details
   // (cashout flag, translated names) come from.
+  //
+  // v2.1 adds optional Leg Options and the events already on the betslip.
+  // Without them the request and response stay as before (only the events are
+  // now cached for a minute), so the live Home widget keeps working until it
+  // sends them.
   const betMakerGenerate =
     (source: {
-      loadEvents: (brandIdentifier: string) => Promise<any[]>;
+      loadEvents: (brandIdentifier: string) => Promise<Event[]>;
       loadSelectionDetails: (
         brandIdentifier: string,
         selectionIds: string[],
@@ -185,27 +240,38 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }) =>
     async (req: Request, res: Response) => {
       try {
-        const { targetOdds, brandIdentifier, language } =
-          betMakerGenerateSchema.parse(req.body);
+        const {
+          targetOdds,
+          brandIdentifier,
+          language,
+          legOptions,
+          betslipEventIds,
+        } = betMakerGenerateSchema.parse(req.body);
 
-        const events = await source.loadEvents(brandIdentifier);
+        const allEvents = await source.loadEvents(brandIdentifier);
+        const events = legOptions
+          ? applyLegOptions(allEvents, legOptions, brandIdentifier)
+          : allEvents;
 
-        // The card promises picks "based on users popular bets", so build from
-        // hot selections first and only widen to every selection when the hot
-        // pool can't reach the target (e.g. very high odds on a quiet day).
-        // The generator's best-effort fallback can return a slip outside the
-        // tolerance, so a hot slip only counts if its total is in range.
-        const hot = await generateBetslip(events, targetOdds, 0.15, {
-          selectionMode: "hot",
-        });
-        const hotInRange =
-          hot !== null &&
-          Math.abs(hot.totalOdds - targetOdds) <= targetOdds * 0.15;
-        const betslip = hotInRange
-          ? hot
-          : ((await generateBetslip(events, targetOdds, 0.15, {
-              selectionMode: "all",
-            })) ?? hot);
+        // Spec v2.1 step 4: new legs avoid matches already on the betslip. If
+        // that lands more than 2% off the target, try again allowing them and
+        // keep whichever slip is closer.
+        const onBetslip = new Set(betslipEventIds);
+        const gap = (slip: BetSlipResult) =>
+          Math.abs(slip.totalOdds - targetOdds) / targetOdds;
+        let betslip = await pickBetMakerSlip(
+          onBetslip.size > 0
+            ? events.filter((e) => !onBetslip.has(String(e.event_id)))
+            : events,
+          targetOdds,
+          legOptions,
+        );
+        if (onBetslip.size > 0 && (betslip === null || gap(betslip) > 0.02)) {
+          const reusing = await pickBetMakerSlip(events, targetOdds, legOptions);
+          if (reusing && (betslip === null || gap(reusing) < gap(betslip))) {
+            betslip = reusing;
+          }
+        }
 
         if (!betslip) {
           return res
@@ -257,33 +323,82 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
     };
 
+  // BetMaker v2.1: the live "N matches available" count above the Generate
+  // button. Counts upcoming matches with at least one popular pick inside the
+  // Leg Options, including matches already on the betslip (they can still be
+  // used). Same pool as generate with Leg Options, so a count above zero means
+  // generate has something to build from.
+  const betMakerCount =
+    (loadEvents: (brandIdentifier: string) => Promise<Event[]>) =>
+    async (req: Request, res: Response) => {
+      try {
+        const { brandIdentifier, legOptions } = betMakerCountSchema.parse(
+          req.body,
+        );
+        const options = legOptions ?? DEFAULT_LEG_OPTIONS;
+        const events = applyLegOptions(
+          await loadEvents(brandIdentifier),
+          options,
+          brandIdentifier,
+        );
+        return res.json({
+          matches: countEventsWithPicks(events, {
+            selectionMode: "hot",
+            minLegOdds: options.legOdds?.min,
+            maxLegOdds: options.legOdds?.max,
+          }),
+        });
+      } catch (error) {
+        if (error instanceof z.ZodError) {
+          return res
+            .status(400)
+            .json({ message: "Invalid input", errors: error.errors });
+        }
+        console.error("Error counting BetMaker matches:", error);
+        res.status(500).json({ message: "Failed to count matches" });
+      }
+    };
+
+  // The count runs on every Leg Options change, so events are cached per brand
+  // for a minute. Generate shares the cache, so the count and the slip are
+  // built from the same events.
+  const EVENTS_CACHE_MS = 60_000;
+
   // Staging: events from the MiniApps gateway (`MINIAPP_ENV`).
+  const loadStagingEvents = cachedByBrand(async (brandIdentifier) => {
+    const raw = (await getAllEvents(brandIdentifier)) as
+      | unknown[]
+      | { status?: string; data?: unknown[] };
+
+    return (
+      Array.isArray(raw)
+        ? raw
+        : Array.isArray((raw as { data?: unknown[] })?.data)
+          ? (raw as { data: unknown[] }).data
+          : []
+    ) as Event[];
+  }, EVENTS_CACHE_MS);
+
   app.post(
     "/api/betmaker/generate",
     betMakerGenerate({
-      loadEvents: async (brandIdentifier) => {
-        const raw = (await getAllEvents(brandIdentifier)) as
-          | unknown[]
-          | { status?: string; data?: unknown[] };
-
-        return Array.isArray(raw)
-          ? raw
-          : Array.isArray((raw as { data?: unknown[] })?.data)
-            ? ((raw as { data: unknown[] }).data as any[])
-            : [];
-      },
+      loadEvents: loadStagingEvents,
       loadSelectionDetails: getSelectionDetails,
     }),
   );
+  app.post("/api/betmaker/count", betMakerCount(loadStagingEvents));
 
-  // Preprod: events straight from the preprod sportsbook.
+  // Preprod: events straight from the preprod sportsbook (football, 1X2 only).
+  const loadPreprodEvents = cachedByBrand(getPreprodEvents, EVENTS_CACHE_MS);
+
   app.post(
     "/api/betmaker/preprod/generate",
     betMakerGenerate({
-      loadEvents: getPreprodEvents,
+      loadEvents: loadPreprodEvents,
       loadSelectionDetails: getPreprodSelectionDetails,
     }),
   );
+  app.post("/api/betmaker/preprod/count", betMakerCount(loadPreprodEvents));
 
   // Proxy endpoint for fetching country data
 
